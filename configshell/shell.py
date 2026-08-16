@@ -895,8 +895,8 @@ class ConfigShell:
         '''
         history = self.prefs['path_history']
         index = self.prefs['path_history_index']
-        if history and index:
-            if index < len(history):
+        if history and index is not None:
+            if 0 <= index < len(history):
                 try:
                     target = self._root_node.get_node(history[index])
                 except ValueError:
