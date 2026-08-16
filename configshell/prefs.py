@@ -113,6 +113,7 @@ class Prefs:
     _prefs = {}
     filename = None
     autosave = False
+    max_saved_path_history = 10
     __borg_state = {}
 
     def __init__(self, filename=None):
@@ -222,7 +223,7 @@ class Prefs:
                         # renaming over it would replace it with a regular file.
                         os.set_blocking(original_fd, True)
                         with os.fdopen(original_fd, 'wb', closefd=False) as fsock:
-                            pickle.dump(self._prefs, fsock, 2)
+                            pickle.dump(self._saved_prefs(), fsock, 2)
                         return
                     acl = _get_access_acl(original_fd)
                 finally:
@@ -230,7 +231,7 @@ class Prefs:
             fd, tmp = _create_tempfile(path, 0o666 if current is None else 0o600)
             try:
                 with os.fdopen(fd, 'wb') as fsock:
-                    pickle.dump(self._prefs, fsock, 2)
+                    pickle.dump(self._saved_prefs(), fsock, 2)
                     fsock.flush()
                     if current is not None:
                         _restore_permissions(fd, current, acl)
@@ -241,6 +242,25 @@ class Prefs:
                 raise
 
             _sync_directory(path.parent)
+
+    def _saved_prefs(self):
+        '''
+        Returns the preferences to write to disk, with path_history cut down
+        to max_saved_path_history entries. The kept window ends at the newest
+        entry unless that would drop the current position (after 'cd <'), in
+        which case it starts at the current position instead.
+        '''
+        data = dict(self._prefs)
+        history = data.get('path_history')
+        limit = max(self.max_saved_path_history, 1)
+        if history and len(history) > limit:
+            start = len(history) - limit
+            index = data.get('path_history_index')
+            if index is not None:
+                start = min(start, max(index, 0))
+                data['path_history_index'] = index - start
+            data['path_history'] = history[start:start + limit]
+        return data
 
     def load(self, filename=None):
         '''

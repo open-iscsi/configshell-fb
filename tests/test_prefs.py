@@ -133,6 +133,82 @@ class PrefsSaveTests(unittest.TestCase):
         self.prefs.load()
         self.assertEqual(self.prefs['example'], 'updated')
 
+    def saved_prefs(self):
+        return unpickle(self.path.read_bytes())
+
+    def test_save_caps_path_history(self):
+        history = [f'/path{i}' for i in range(25)]
+        self.prefs['path_history'] = history
+        self.prefs['path_history_index'] = 24
+
+        self.prefs.save()
+
+        saved = self.saved_prefs()
+        self.assertEqual(saved['path_history'], history[-10:])
+        self.assertEqual(saved['path_history_index'], 9)
+        self.assertEqual(saved['example'], 'updated')
+        # The in-memory history is left alone.
+        self.assertIs(self.prefs['path_history'], history)
+        self.assertEqual(len(history), 25)
+        self.assertEqual(self.prefs['path_history_index'], 24)
+
+    def test_save_keeps_current_path_after_going_back(self):
+        history = [f'/path{i}' for i in range(25)]
+        for index, expected in ((3, history[3:13]), (15, history[15:25]), (0, history[:10])):
+            with self.subTest(index=index):
+                self.prefs['path_history'] = history
+                self.prefs['path_history_index'] = index
+
+                self.prefs.save()
+
+                saved = self.saved_prefs()
+                self.assertEqual(saved['path_history'], expected)
+                self.assertEqual(saved['path_history'][saved['path_history_index']], history[index])
+
+    def test_save_keeps_at_least_one_path(self):
+        self.prefs['path_history'] = ['/', '/a', '/b']
+        self.prefs['path_history_index'] = 2
+        for limit in (0, -1):
+            with self.subTest(limit=limit), patch.object(Prefs, 'max_saved_path_history', limit):
+                self.prefs.save()
+
+                saved = self.saved_prefs()
+                self.assertEqual(saved['path_history'], ['/b'])
+                self.assertEqual(saved['path_history_index'], 0)
+
+    def test_save_leaves_short_or_missing_history_alone(self):
+        cases = {
+            'short': {'path_history': ['/', '/a'], 'path_history_index': 1},
+            'exactly at limit': {
+                'path_history': [f'/path{i}' for i in range(10)],
+                'path_history_index': 4,
+            },
+            'empty': {'path_history': [], 'path_history_index': 0},
+            'unset': {'path_history': None, 'path_history_index': None},
+            'missing': {},
+        }
+        for name, history_prefs in cases.items():
+            with self.subTest(name):
+                self.prefs._prefs = {'example': 'updated', **history_prefs}
+
+                self.prefs.save()
+
+                self.assertEqual(self.saved_prefs(), self.prefs._prefs)
+
+    def test_save_shrinks_oversized_prefs_file(self):
+        history = [f'/path{i}' for i in range(10_000)]
+        self.path.write_bytes(pickle.dumps(
+            {'path_history': history, 'path_history_index': 9_999}, 2))
+        original_size = self.path.stat().st_size
+        self.prefs.load()
+
+        self.prefs.save()
+
+        saved = self.saved_prefs()
+        self.assertEqual(saved['path_history'], history[-10:])
+        self.assertEqual(saved['path_history_index'], 9)
+        self.assertLess(self.path.stat().st_size, original_size // 100)
+
     def test_new_file_mode_follows_umask(self):
         for umask, expected in ((0o022, 0o644), (0o077, 0o600), (0o002, 0o664)):
             with self.subTest(umask=oct(umask)):
