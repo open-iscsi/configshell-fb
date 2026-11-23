@@ -1,16 +1,24 @@
 import errno
+import io
 import os
+import pickle
 import stat
 import struct
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from configshell.prefs import Prefs
+from configshell.shell import ConfigShell
 
 ACCESS_ACL = 'system.posix_acl_access'
 DEFAULT_ACL = 'system.posix_acl_default'
+
+
+def unpickle(data):
+    return pickle.loads(data)  # noqa: S301 data written by the test itself
 
 
 class PrefsSaveTests(unittest.TestCase):
@@ -118,6 +126,117 @@ class PrefsSaveTests(unittest.TestCase):
 
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o444)
+
+    def test_save_load_round_trip(self):
+        self.prefs.save()
+        self.prefs._prefs = {}
+        self.prefs.load()
+        self.assertEqual(self.prefs['example'], 'updated')
+
+    def test_new_file_mode_follows_umask(self):
+        for umask, expected in ((0o022, 0o644), (0o077, 0o600), (0o002, 0o664)):
+            with self.subTest(umask=oct(umask)):
+                self.path.unlink(missing_ok=True)
+                old_umask = os.umask(umask)
+                try:
+                    self.prefs.save()
+                finally:
+                    os.umask(old_umask)
+                self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), expected)
+
+    def test_save_keeps_symlink(self):
+        target = self.path.with_name('target.bin')
+        target.write_bytes(b'')
+        self.path.symlink_to(target.name)
+
+        self.prefs.save()
+
+        self.assertTrue(self.path.is_symlink())
+        self.assertEqual(unpickle(target.read_bytes()), {'example': 'updated'})
+
+    def test_failed_save_keeps_original_and_removes_temp_file(self):
+        self.prefs.save()
+        original = self.path.read_bytes()
+        self.prefs._prefs['unpicklable'] = lambda: None
+
+        with self.assertRaises((pickle.PicklingError, AttributeError)):
+            self.prefs.save()
+
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual([entry.name for entry in self.path.parent.iterdir()], [self.path.name])
+
+    def test_save_writes_to_fifo_in_place(self):
+        os.mkfifo(self.path)
+        read_fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, read_fd)
+
+        self.prefs.save()
+
+        self.assertTrue(stat.S_ISFIFO(os.lstat(self.path).st_mode))
+        self.assertEqual(unpickle(os.read(read_fd, 65536)), {'example': 'updated'})
+        self.assertEqual([entry.name for entry in self.path.parent.iterdir()], [self.path.name])
+
+    def test_save_skips_sync_of_unreadable_directory(self):
+        self.path.parent.chmod(0o300)
+        self.addCleanup(self.path.parent.chmod, 0o700)
+        if os.access(self.path.parent, os.R_OK):
+            self.skipTest('Current user can read mode 0300 directories')
+
+        self.prefs.save()
+
+        self.path.parent.chmod(0o700)
+        self.assertEqual(unpickle(self.path.read_bytes()), {'example': 'updated'})
+
+    def test_save_ignores_unsupported_directory_sync(self):
+        fsync = os.fsync
+
+        def fail_for_directories(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+            fsync(fd)
+
+        with patch.object(os, 'fsync', side_effect=fail_for_directories):
+            self.prefs.save()
+
+        self.assertEqual(unpickle(self.path.read_bytes()), {'example': 'updated'})
+
+    def test_save_keeps_group_when_owner_cannot_change(self):
+        self.path.write_bytes(b'')
+        original = self.path.stat()
+        calls = []
+
+        def deny_owner_change(_fd, uid, gid):
+            calls.append((uid, gid))
+            if uid != -1:
+                raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+        with patch.object(os, 'fchown', side_effect=deny_owner_change):
+            self.prefs.save()
+
+        self.assertEqual(calls, [(original.st_uid, original.st_gid), (-1, original.st_gid)])
+
+
+class ConfigShellPrefsTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def test_starts_with_default_prefs_when_prefs_file_is_damaged(self):
+        damaged_files = {
+            'truncated': b'\x80\x02}q\x00(X\x05',
+            'invalid UTF-8': b'\x80\x02X\x01\x00\x00\x00\xff.',
+        }
+        prefs_file = self.directory / 'prefs.bin'
+        for name, content in damaged_files.items():
+            fresh_prefs = patch.object(Prefs, '_Prefs__borg_state', {'_prefs': {}})
+            with self.subTest(name), fresh_prefs, redirect_stdout(io.StringIO()):
+                prefs_file.write_bytes(content)
+
+                shell = ConfigShell(str(self.directory))
+
+                self.assertEqual(shell.prefs['color_mode'], ConfigShell.default_prefs['color_mode'])
+                self.assertIsInstance(unpickle(prefs_file.read_bytes()), dict)
 
 
 if __name__ == '__main__':
