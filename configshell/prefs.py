@@ -24,6 +24,9 @@ from contextlib import suppress
 from pathlib import Path
 
 _ACCESS_ACL = 'system.posix_acl_access'
+# No ACL, or no ACL support (ENOSYS: e.g. xattr calls blocked by seccomp).
+# ENOTSUP also covers EOPNOTSUPP, which has the same value on Linux.
+_NO_ACL_ERRNOS = (errno.ENODATA, errno.ENOTSUP, errno.ENOSYS)
 
 
 def _create_tempfile(path, mode):
@@ -50,15 +53,19 @@ def _get_access_acl(fd):
     try:
         return os.getxattr(fd, _ACCESS_ACL)
     except OSError as error:
-        if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+        if error.errno not in _NO_ACL_ERRNOS:
             raise
         return None
 
 
 def _restore_permissions(fd, original, acl):
-    # Keep the original ownership where permitted.
-    with suppress(PermissionError):
+    # Keep the original ownership where permitted. Without root, the owner
+    # can't be changed, but the group can if we are a member of it.
+    try:
         os.fchown(fd, original.st_uid, original.st_gid)
+    except PermissionError:
+        with suppress(PermissionError):
+            os.fchown(fd, -1, original.st_gid)
 
     # Clear any inherited ACL before widening permissions.
     if acl is not None:
@@ -67,9 +74,31 @@ def _restore_permissions(fd, original, acl):
         try:
             os.removexattr(fd, _ACCESS_ACL)
         except OSError as error:
-            if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+            if error.errno not in _NO_ACL_ERRNOS:
                 raise
     os.fchmod(fd, stat.S_IMODE(original.st_mode))
+
+
+def _sync_directory(path):
+    '''
+    Persists the directory entries in path, such as a renamed file. This is
+    best effort, since the renamed file itself is already complete: skip it
+    if the directory can't be opened for reading (e.g. mode 0300), or if its
+    filesystem can't sync directories.
+    @param path: The directory to sync.
+    @type path: Path
+    '''
+    try:
+        dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except PermissionError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError as error:
+        if error.errno not in (errno.EINVAL, errno.ENOTSUP):
+            raise
+    finally:
+        os.close(dir_fd)
 
 
 class Prefs:
@@ -187,6 +216,14 @@ class Prefs:
             else:
                 try:
                     current = os.fstat(original_fd)
+                    if not stat.S_ISREG(current.st_mode):
+                        # Not a regular file, e.g. a symlink to /dev/null that
+                        # discards the prefs, or a FIFO. Write to it in place:
+                        # renaming over it would replace it with a regular file.
+                        os.set_blocking(original_fd, True)
+                        with os.fdopen(original_fd, 'wb', closefd=False) as fsock:
+                            pickle.dump(self._prefs, fsock, 2)
+                        return
                     acl = _get_access_acl(original_fd)
                 finally:
                     os.close(original_fd)
@@ -203,12 +240,7 @@ class Prefs:
                 tmp.unlink(missing_ok=True)
                 raise
 
-            # Persist the directory entry created by the rename.
-            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            _sync_directory(path.parent)
 
     def load(self, filename=None):
         '''
