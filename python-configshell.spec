@@ -44,6 +44,7 @@ Summary:        A framework to implement simple but nice CLIs
 %pyproject_save_files -l configshell configshell_fb
 
 %check
+%pyproject_verify_license
 %pyproject_check_import
 
 %files -n python3-configshell -f %{pyproject_files}
