@@ -36,10 +36,16 @@ packages = [
     "configshell_fb",  # deprecated alias of configshell
 ]
 
+[dependency-groups]
+test = [
+    "pytest",
+]
+
 [tool.hatch.envs.default]
 dependencies = [
     "ruff",
     "pre-commit",
+    "pytest",
 ]
 
 [tool.ruff]

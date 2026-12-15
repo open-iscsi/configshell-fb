@@ -33,7 +33,7 @@ Summary:        A framework to implement simple but nice CLIs
 %autosetup -n configshell_fb-%{version}
 
 %generate_buildrequires
-%pyproject_buildrequires
+%pyproject_buildrequires -g test
 
 %build
 %pyproject_wheel
@@ -46,6 +46,7 @@ Summary:        A framework to implement simple but nice CLIs
 %check
 %pyproject_verify_license
 %pyproject_check_import
+%pytest
 
 %files -n python3-configshell -f %{pyproject_files}
 %doc README.md
